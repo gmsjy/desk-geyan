@@ -21,6 +21,12 @@ pub fn last_save_err() -> u32 {
     LAST_SAVE_ERR.load(Ordering::Relaxed)
 }
 
+/// 取走「最近一次保存失败」并清零。给运行期轮询用：保存失败的调用点有几十处，
+/// 逐个检查返回值既啰嗦又必然漏；统一由 `tick` 消费一次，用户一定能看到提示。
+pub fn take_save_err() -> u32 {
+    LAST_SAVE_ERR.swap(0, Ordering::Relaxed)
+}
+
 /// 可循环切换的字体候选。都是系统自带、一定存在的字体，
 /// 不做「字体是否存在」的探测 —— 不存在的字体 GDI 会静默回退，不会崩。
 pub const FONT_PRESETS: [&str; 7] = [
@@ -166,6 +172,64 @@ impl Mode {
             Mode::Glass => "毛玻璃模式",
             Mode::TextOnly => "纯文字模式",
         }
+    }
+}
+
+/// 置顶三态。
+///
+/// - `Always`：始终在 TOPMOST 带里（旧版 `always_on_top=true` 的行为）；
+/// - `DesktopOnly`：只在桌面/本程序窗口在前台时置顶；普通应用窗口在前台时
+///   降到非置顶带，避免挂件压住用户正在工作的窗口；
+/// - `Off`：从不置顶（旧版 `always_on_top=false`）。
+///
+/// 旧配置只有布尔 `always_on_top`，加载时 true → Always、false → Off；
+/// 新版另写一个 `topmost=` 键，旧程序仍能读 `always_on_top` 降级运行。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TopmostMode {
+    #[default]
+    Always,
+    DesktopOnly,
+    Off,
+}
+
+impl TopmostMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            TopmostMode::Always => "始终置顶",
+            TopmostMode::DesktopOnly => "仅桌面",
+            TopmostMode::Off => "关闭置顶",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            TopmostMode::Always => "always",
+            TopmostMode::DesktopOnly => "desktop",
+            TopmostMode::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> TopmostMode {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "always" | "top" | "true" | "1" | "始终" | "始终置顶" => TopmostMode::Always,
+            "desktop" | "desktop_only" | "仅桌面" => TopmostMode::DesktopOnly,
+            "off" | "false" | "0" | "关闭" | "关闭置顶" => TopmostMode::Off,
+            _ => TopmostMode::Always,
+        }
+    }
+
+    /// 循环切换（热键 / 托盘菜单用）：始终 → 仅桌面 → 关闭 → 始终。
+    pub fn next(self) -> TopmostMode {
+        match self {
+            TopmostMode::Always => TopmostMode::DesktopOnly,
+            TopmostMode::DesktopOnly => TopmostMode::Off,
+            TopmostMode::Off => TopmostMode::Always,
+        }
+    }
+
+    /// 写给旧版程序看的布尔值：只有 `Off` 才是 false。
+    pub fn legacy_bool(self) -> bool {
+        self != TopmostMode::Off
     }
 }
 
@@ -395,7 +459,8 @@ pub struct Config {
     pub opacity: i32,
     pub mode: Mode,
     pub anim: Anim,
-    pub always_on_top: bool,
+    /// 置顶三态（见 [`TopmostMode`]）。旧配置的 `always_on_top` 仍能加载。
+    pub topmost: TopmostMode,
     pub show_clock: bool,
     pub show_date: bool,
     pub show_quote: bool,
@@ -441,6 +506,8 @@ pub struct Config {
     pub auto_hide_fs: bool,
     /// 首次定位时自动吸附到屏幕右上角
     pub placed: bool,
+    /// 首次运行提示是否已经看过。只在真正的交互式启动里消费。
+    pub tutorial_done: bool,
     /// 版式：横排 / 竖排（形态 A 卷轴式）
     pub orient: Orient,
     /// 竖版形态（A 条幅 / B 极简 / C 栏头）。横版下无意义。
@@ -540,7 +607,7 @@ impl Default for Config {
             opacity: 215,
             mode: Mode::Glass,
             anim: Anim::Marquee,
-            always_on_top: true,
+            topmost: TopmostMode::Always,
             show_clock: true,
             show_date: true,
             show_quote: true,
@@ -562,6 +629,7 @@ impl Default for Config {
             visible: true,
             auto_hide_fs: true,
             placed: false,
+            tutorial_done: false,
             orient: Orient::Horizontal,
             // 老板定的默认形态：B 极简（时间横排压顶、无界栏、正文居中）
             v_style: VStyle::Minimal,
@@ -829,7 +897,15 @@ impl Config {
         for (k, v) in kvs.iter().filter(|(k, _)| k == "orient") {
             apply_kv(&mut cfg, k, v);
         }
-        for (k, v) in kvs.iter().filter(|(k, _)| k != "orient") {
+        // `topmost` 最后应用：文件里同时有旧键 `always_on_top` 和新键 `topmost` 时，
+        // 新键必须赢，否则「仅桌面」会被旧键 true 覆盖回「始终置顶」。
+        for (k, v) in kvs
+            .iter()
+            .filter(|(k, _)| k != "orient" && k != "topmost")
+        {
+            apply_kv(&mut cfg, k, v);
+        }
+        for (k, v) in kvs.iter().filter(|(k, _)| k == "topmost") {
             apply_kv(&mut cfg, k, v);
         }
         // 旧配置没有 `dpi`，此时 `w/h` 已经是当前屏幕的物理值；
@@ -854,6 +930,7 @@ impl Config {
              mode={}\n\
              anim={}\n\
              always_on_top={}\n\
+             topmost={}\n\
              show_clock={}\n\
              show_date={}\n\
              show_quote={}\n\
@@ -875,6 +952,7 @@ impl Config {
              visible={}\n\
              auto_hide_fs={}\n\
              placed={}\n\
+             tutorial_done={}\n\
              orient={}\n\
              v_style={}\n\
              letter_spacing={}\n\
@@ -912,7 +990,8 @@ impl Config {
             self.opacity,
             if self.mode == Mode::Glass { "glass" } else { "text" },
             self.anim.key(),
-            self.always_on_top,
+            self.topmost.legacy_bool(),
+            self.topmost.key(),
             self.show_clock,
             self.show_date,
             self.show_quote,
@@ -934,6 +1013,7 @@ impl Config {
             self.visible,
             self.auto_hide_fs,
             self.placed,
+            self.tutorial_done,
             self.orient.key(),
             self.v_style.key(),
             self.letter_spacing,
@@ -969,7 +1049,10 @@ impl Config {
             self.island_notify,
         );
         match write_atomic(&Self::path(), text.as_bytes()) {
-            Ok(()) => LAST_SAVE_ERR.store(0, Ordering::Relaxed),
+            // 成功**不**清错误：失败可能发生在两次 tick 之间，紧接着的一次
+            // 成功保存不该把「刚才没写进去」这件事抹掉。错误由 `take_save_err`
+            // 消费后清零（见 `poll_save_error`）。
+            Ok(()) => {}
             Err(e) => LAST_SAVE_ERR.store(
                 e.raw_os_error().map(|c| c as u32).unwrap_or(u32::MAX),
                 Ordering::Relaxed,
@@ -1032,7 +1115,15 @@ pub fn apply_kv(cfg: &mut Config, k: &str, v: &str) {
             }
         }
         "anim" => cfg.anim = Anim::parse(v),
-        "always_on_top" => cfg.always_on_top = parse_bool(v, cfg.always_on_top),
+        "always_on_top" => {
+            // 旧键：true 只能表达「始终置顶」，不能凭空猜出「仅桌面」。
+            cfg.topmost = if parse_bool(v, cfg.topmost.legacy_bool()) {
+                TopmostMode::Always
+            } else {
+                TopmostMode::Off
+            }
+        }
+        "topmost" => cfg.topmost = TopmostMode::parse(v),
         "show_clock" => cfg.show_clock = parse_bool(v, cfg.show_clock),
         "show_date" => cfg.show_date = parse_bool(v, cfg.show_date),
         "show_quote" => cfg.show_quote = parse_bool(v, cfg.show_quote),
@@ -1066,6 +1157,7 @@ pub fn apply_kv(cfg: &mut Config, k: &str, v: &str) {
         "visible" => cfg.visible = parse_bool(v, cfg.visible),
         "auto_hide_fs" => cfg.auto_hide_fs = parse_bool(v, cfg.auto_hide_fs),
         "placed" => cfg.placed = parse_bool(v, cfg.placed),
+        "tutorial_done" => cfg.tutorial_done = parse_bool(v, cfg.tutorial_done),
         // 版式：走 set_orient 而不是裸赋值 —— 它会顺手把窗口尺寸换成新形态的默认值
         // （只在该形态还没被用户改过时），这正是 `--dump orient=vertical` 想要的。
         "orient" => cfg.set_orient(Orient::parse(v)),
@@ -1142,5 +1234,25 @@ pub fn apply_kv(cfg: &mut Config, k: &str, v: &str) {
             cfg.island_events_keep = parse_bool(v, cfg.island_events_keep)
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod topmost_tests {
+    use super::*;
+
+    #[test]
+    fn 置顶三态兼容旧布尔并可循环() {
+        let mut c = Config::default();
+        apply_kv(&mut c, "always_on_top", "false");
+        assert_eq!(c.topmost, TopmostMode::Off);
+        apply_kv(&mut c, "always_on_top", "true");
+        assert_eq!(c.topmost, TopmostMode::Always);
+        apply_kv(&mut c, "topmost", "desktop");
+        assert_eq!(c.topmost, TopmostMode::DesktopOnly);
+        let off = c.topmost.next();
+        assert_eq!(off, TopmostMode::Off);
+        assert!(!off.legacy_bool());
+        assert_eq!(TopmostMode::parse("始终置顶"), TopmostMode::Always);
     }
 }

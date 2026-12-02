@@ -39,7 +39,7 @@ use crate::{autostart, clipboard, favorites};
 // 这条和 `bench` 模块里那条是同一个函数 —— 测试夹具要发的消息就是它，
 // 没道理让 wndproc 里的调试计数另起一套。
 use crate::bench::{mouse_moves_at, press, pump, pump_wait, send_mouse, with_config_guard};
-use crate::config::{self, Anim, Config, Mode, Orient};
+use crate::config::{self, Anim, Config, Mode, Orient, TopmostMode};
 use crate::config_ui;
 use crate::ffi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDPIAware, SetProcessDpiAwarenessContext};
 use crate::gfx;
@@ -87,7 +87,7 @@ fn cfg_fingerprint(a: &App) -> String {
         shadow = c.shadow,
         fit = c.fit,
         sec = c.seconds,
-        top = c.always_on_top,
+        top = c.topmost.key(),
         autohide = c.auto_hide_fs,
         layout = c.layout_mode,
         paused = c.paused,
@@ -293,13 +293,67 @@ fn probe_inner() -> i32 {
         ));
         rows.push((
             "总在最前",
-            if a.cfg.always_on_top && both(WS_EX_TOPMOST) {
+            if a.cfg.topmost == TopmostMode::Always && both(WS_EX_TOPMOST) {
                 R::Pass
             } else {
                 R::Info
             },
-            format!("always_on_top={}", a.cfg.always_on_top),
+            format!("topmost={}", a.cfg.topmost.label()),
         ));
+        {
+            // 模拟「另一个置顶窗口后来居上 / 挂件被移出置顶带」：
+            // 先真的摘掉 TOPMOST，再让低频守卫自己恢复。
+            a.cfg.topmost = TopmostMode::Always;
+            SetWindowPos(
+                a.text,
+                HWND_NOTOPMOST as *mut _,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let dropped =
+                (GetWindowLongPtrW(a.text, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST == 0;
+            a.topmost_last =
+                std::time::Instant::now() - std::time::Duration::from_secs(3);
+            topmost_guard(a, std::time::Instant::now());
+            let restored =
+                (GetWindowLongPtrW(a.text, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST != 0;
+            rows.push((
+                "置顶保活（被移出 TOPMOST 后自动恢复）",
+                if dropped && restored { R::Pass } else { R::Fail },
+                format!("移出={dropped} 恢复={restored}"),
+            ));
+        }
+        {
+            // 三态落地：不是只改 cfg 里的标签，窗口样式位必须跟着变。
+            let prev = a.cfg.topmost;
+            a.cfg.topmost = TopmostMode::Off;
+            super::apply_topmost(a);
+            pump();
+            let off_ok = {
+                let p = (GetWindowLongPtrW(a.panel, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
+                let t = (GetWindowLongPtrW(a.text, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
+                p == 0 && t == 0
+            };
+            a.cfg.topmost = TopmostMode::Always;
+            super::apply_topmost(a);
+            pump();
+            let on_ok = {
+                let p = (GetWindowLongPtrW(a.panel, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
+                let t = (GetWindowLongPtrW(a.text, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
+                p != 0 && t != 0
+            };
+            a.cfg.topmost = prev;
+            super::apply_topmost(a);
+            pump();
+            rows.push((
+                "置顶三态：关闭 / 始终",
+                if off_ok && on_ok { R::Pass } else { R::Fail },
+                format!("Off 摘除={off_ok} Always 恢复={on_ok}"),
+            ));
+        }
     rows.push((
         "全局热键",
         if a.hotkeys.len() >= HOTKEY_EXPECT {
@@ -1287,6 +1341,21 @@ fn probe_inner() -> i32 {
                         gdi1.map(|v| v as i64).unwrap_or(-1)
                     ),
                 ));
+            }
+
+            {
+                // 小屏 / 高 DPI 下窗口可能排不下；滚动条必须真能把最后一行带进来。
+                if let Some((before, after, ch)) = config_ui::test_scroll_to_bottom(a) {
+                    let ok = before > ch && after <= ch && after < before;
+                    rows.push((
+                        "设置面板·小窗能滚到最后一行",
+                        if ok { R::Pass } else { R::Fail },
+                        format!(
+                            "内容底 {before}px → {after}px · 客户区高 {ch}px · 溢出={}",
+                            before > ch
+                        ),
+                    ));
+                }
             }
 
             config_ui::close(a);

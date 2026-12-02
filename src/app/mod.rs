@@ -345,6 +345,12 @@ pub(crate) const MI_ISLAND_DOT_COLOR: u32 = 124;
 /// 撞名会让按钮静默跑到缩放逻辑上去。
 pub(crate) const MI_DESK_FIT: u32 = 125;
 
+// 置顶三态（设置面板的单选）。`MI_TOPMOST`（22）保留给热键 / 托盘的
+// 「循环切换」；面板直接发这三条，点哪档就是哪档，不再靠翻 bool 猜。
+pub(crate) const MI_TOPMOST_ALWAYS: u32 = 126;
+pub(crate) const MI_TOPMOST_DESKTOP: u32 = 127;
+pub(crate) const MI_TOPMOST_OFF: u32 = 128;
+
 /// 竖版形态单选命令：87 / 88 / 89 = A 条幅 / B 极简 / C 栏头
 ///
 /// 只影响竖版。横版下点了也存下来（下次切回竖版就是它），不弹提示 ——
@@ -532,6 +538,11 @@ pub(crate) struct App {
     /// 上次上屏的时刻。拖动期间用它把重绘节流到 8ms 一帧：
     /// 状态照收（每条鼠标消息都即时更新），画面按节拍出。
     last_present: std::time::Instant,
+    /// 上次**尝试**上屏的时刻。与 `last_present` 分开：ULW 失败时不能把
+    /// 「尝试过」当成「已经显示」，但节流与失败重试又需要知道上次尝试时间。
+    last_attempt: std::time::Instant,
+    /// 连续 ULW 失败次数。>0 时重绘按 2 秒退避，而不是每拍 25Hz 空转。
+    present_fails: u32,
     /// 累计出帧数。测试靠它证明「移动期间一次整帧重绘都没发生」。
     renders: u32,
     /// 复现旧实现的开关：整窗移动时也逐条消息跑整帧重绘。
@@ -562,6 +573,16 @@ pub(crate) struct App {
     /// 跑马灯首帧：格言应当已经在带内，而不是让用户先看一段空白
     primed: bool,
     last_tick: std::time::Instant,
+    /// 置顶保活上一次校正的时间。TOPMOST 只是置顶带资格，不是带内最高位；
+    /// 其他置顶窗口后来居上时，需要低频把挂件重新提到带顶。
+    topmost_last: std::time::Instant,
+    /// 当前窗口**实际**在不在 TOPMOST 带里。三态守卫靠它判断「要不要动作」，
+    /// 不能拿 `cfg.topmost` 顶替 —— 「仅桌面」时配置没变、状态会变。
+    topmost_active: bool,
+    /// 最近一次已经提示过的配置保存错误码（0 = 没有）。
+    last_save_toast: u32,
+    /// 诊断 / 自检运行：抑制气泡与对话框，避免无人值守的脚本被弹窗卡住。
+    headless: bool,
     /// PR2 悬停暂停：光标悬停累计器（纯逻辑在 `transition::hover_decide`）
     hover: transition::HoverState,
     /// PR2 悬停暂停的**生效值**：true 时 dwell/跑马灯冻结、needs_frame 排除出帧。
@@ -730,6 +751,8 @@ impl App {
             grab_off: (0, 0),
             dirty: true,
             last_present: std::time::Instant::now(),
+            last_attempt: std::time::Instant::now(),
+            present_fails: 0,
             renders: 0,
             legacy_drag: std::env::var("DG_LEGACY_DRAG").is_ok(),
             clock_rect: unsafe { zeroed() },
@@ -752,6 +775,10 @@ impl App {
             clock_stamp: u64::MAX,
             primed: false,
             last_tick: std::time::Instant::now(),
+            topmost_last: std::time::Instant::now(),
+            topmost_active: false,
+            last_save_toast: 0,
+            headless: std::env::var("DG_DIAGNOSTIC").is_ok(),
             hover: transition::HoverState::default(),
             hover_paused: false,
             last_move: std::time::Instant::now(),
@@ -1008,7 +1035,6 @@ pub(crate) unsafe fn bootstrap(a: &mut App) -> bool {
     };
     a.text = text;
 
-    raise_pair(a);
     apply_topmost(a);
     apply_mode(a);
     register_hotkeys(a);
@@ -1032,6 +1058,10 @@ pub(crate) unsafe fn bootstrap(a: &mut App) -> bool {
     if a.cfg.island {
         island::create(a);
     }
+    // 岛的窗口类也是按 `desired_topmost` 建的，但 `island::create` 发生在
+    // 上面那次 `apply_topmost` 之后 —— 这里再落一次，保证「仅桌面」模式
+    // 下岛和格言在同一个带里（顺序也由 `raise_pair` 统一）。
+    apply_topmost(a);
     true
 }
 
@@ -1112,6 +1142,10 @@ pub(crate) fn run() -> i32 {
             if std::env::var("DG_OPEN_CONFIG").is_ok() {
                 config_ui::open(a);
             }
+
+            // 首次运行的可见提示与启动期错误播报。放在 `run()` 而不是
+            // `bootstrap()`：诊断命令也走 bootstrap，绝不能被弹窗卡住。
+            startup_hints(a);
         });
 
         // ---- 消息泵
@@ -1165,7 +1199,7 @@ mod command_id_tests {
             MI_ISLAND_BODY_COLOR, MI_ISLAND_ACCENT_COLOR, MI_ISLAND_W_DOWN,
             MI_ISLAND_W_UP, MI_ISLAND_H_DOWN, MI_ISLAND_H_UP, MI_ISLAND_KEEP,
             MI_ISLAND_PEEK_DOWN, MI_ISLAND_PEEK_UP, MI_ISLAND_DOT_COLOR, MI_DESK_FIT,
-            MI_VSTYLE_BASE,
+            MI_VSTYLE_BASE, MI_TOPMOST_ALWAYS, MI_TOPMOST_DESKTOP, MI_TOPMOST_OFF,
         ];
         // 连续段展开（基址已在 named 里，这里只补段内其余成员）：
         // 动效 4 档、岛条目 7 项、竖排形态 3 档。版式 2 档（70/71）已全命名，无需展开。

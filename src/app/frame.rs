@@ -99,7 +99,7 @@ fn fullscreen_guard(a: &mut App, now: std::time::Instant) {
 /// 全屏藏窗口是系统的临时状态，用户意图必须原样留在 `cfg.visible` 里 ——
 /// 走 `set_visible` 会把「用户本来开着」这个事实覆盖掉，退出全屏后就
 /// 再也分不清该不该恢复。
-pub(crate) fn temp_hide(a: &App, hide: bool) {
+pub(crate) fn temp_hide(a: &mut App, hide: bool) {
     unsafe {
         if hide {
             ShowWindow(a.text, SW_HIDE);
@@ -114,10 +114,20 @@ pub(crate) fn temp_hide(a: &App, hide: bool) {
             ShowWindow(a.text, SW_SHOWNOACTIVATE);
         }
     }
+    // 恢复可见必须**补一帧**。`ShowWindow` 只恢复窗口对象；如果分层表面在
+    // 隐藏期间被 DWM 丢弃，屏幕上就是一个空窗口 —— 而「0 帧策略」会让它
+    // 一直空到下次内容变化。注释以前就写着「恢复由 temp_hide 补一帧」，
+    // 但实现里没有这一步，这次把注释和代码对齐。
+    if !hide {
+        render_and_present(a);
+    }
 }
 
 pub(crate) fn tick(a: &mut App) {
     let now = std::time::Instant::now();
+    // 保存失败可能发生在任何一条设置路径上；统一在每拍开头消费一次，
+    // 放在可见性早退之前 —— 窗口藏起来时也要能提示。
+    poll_save_error(a);
     let dt = (now - a.last_tick).as_secs_f32().min(0.25);
     a.last_tick = now;
     // 全屏检测放在 grab 早退**之前**：拖动中也可能撞上「用户切进了游戏」，
@@ -129,6 +139,7 @@ pub(crate) fn tick(a: &mut App) {
     if !a.cfg.visible || a.fs_hidden {
         return;
     }
+    topmost_guard(a, now);
     // 拖动期间一拍都不出：手的动作优先。
     //
     // 定时器 25Hz，跑马灯每拍是 ~780µs 的整帧重绘，而它跟鼠标消息抢的是
@@ -146,6 +157,14 @@ pub(crate) fn tick(a: &mut App) {
         // 所以这一拍必须补一次 —— `dirty` 没置位时它是个空调用。
         render_if_due(a, false);
         return;
+    }
+    // 低频看门狗：静止 / 悬停暂停时 `needs_frame` 为假，表面若被 DWM
+    // 静默丢弃就再也没有一帧会重新提交内容。每 2 秒强制重提一次当前画面，
+    // 成本约 0.5fps（<0.1% CPU），但能根治「窗口在、样式对、屏幕空白」。
+    if now.duration_since(a.last_attempt) >= PRESENT_RETRY
+        && now.duration_since(a.last_present) >= PRESENT_RETRY
+    {
+        render_and_present(a);
     }
     // PR2 悬停暂停：光标停在挂件上 = 强阅读意图，冻结轮播/滚动。
     // 判定读**真实窗口矩形**（家规：不拿 cfg 顶替）；tick 是轮询、无消息可用，

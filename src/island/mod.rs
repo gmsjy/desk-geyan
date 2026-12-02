@@ -40,12 +40,13 @@ use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFro
 // 给自定义 ffi 用的 isize 口径不同，留在本 FFI 层。
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, KillTimer,
-    LoadCursorW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, WNDCLASSW,
+    LoadCursorW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
+    HWND_TOPMOST, WNDCLASSW,
 };
 
 use self::content::{Items, Samples};
 use self::geom::{IslandRect, State};
-use crate::app::{module_handle, window_dpi, with_app, App};
+use crate::app::{desired_topmost, module_handle, window_dpi, with_app, App};
 use crate::consts::*;
 use crate::gfx::Frame;
 use crate::util::wide;
@@ -324,6 +325,15 @@ unsafe extern "system" fn island_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             0
         }
+        WM_DWMCOMPOSITIONCHANGED => {
+            with_app(|a| {
+                crate::app::apply_topmost(a);
+                raise(a, desired_topmost(a));
+                a.island.dirty = true;
+                draw::render(a);
+            });
+            0
+        }
         _ => DefWindowProcW(h, msg, wp, lp),
     }
 }
@@ -372,10 +382,15 @@ pub(crate) unsafe fn create(a: &mut App) -> bool {
     );
 
     let title = wide("DeskGeyanIsland");
+    let ex = WS_EX_TOOLWINDOW
+        | WS_EX_NOACTIVATE
+        | WS_EX_LAYERED
+        | WS_EX_TRANSPARENT
+        | if desired_topmost(a) { WS_EX_TOPMOST } else { 0 };
     let h = CreateWindowExW(
         // LAYERED 是硬需求：ULW + 逐像素 alpha。TRANSPARENT 只有分层窗口上才有效
         // （铁律 9），这里两个都给，P0/P1 恒定穿透。
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        ex,
         cls.as_ptr(),
         title.as_ptr(),
         WS_POPUP | WS_VISIBLE,
@@ -486,14 +501,14 @@ pub(crate) fn recompute(a: &mut App) {
 
 /// 把岛提到 z 序最前。`raise_pair` 每次提格言之后都要调它 ——
 /// TOPMOST 组内后设置者在上，不补这一步格言会把岛压下去。
-pub(crate) fn raise(a: &App) {
+pub(crate) fn raise(a: &App, topmost: bool) {
     if !a.island.on() {
         return;
     }
     unsafe {
         SetWindowPos(
             a.island.hwnd,
-            HWND_TOPMOST,
+            if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
             0,
             0,
             0,

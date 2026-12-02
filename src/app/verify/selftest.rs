@@ -1848,7 +1848,9 @@ pub(crate) fn selftest() -> i32 {
             MI_QUOTE,
             // 桌面适配（2026-11-24）：塞在「显示内容」行尾，不增面板高度
             MI_DESK_FIT,
-            MI_TOPMOST,
+            MI_TOPMOST_ALWAYS,
+            MI_TOPMOST_DESKTOP,
+            MI_TOPMOST_OFF,
             MI_AUTOHIDE,
             MI_AUTOSTART,
             MI_LAYOUT,
@@ -3567,13 +3569,15 @@ pub(crate) fn selftest() -> i32 {
         // 白改了，还以为程序没记住。这里把 `.tmp` 占成一个目录，让
         // `File::create` 必然失败，再断言错误码非 0。
         {
-            let tmp = Config::path().with_extension("ini.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_dir_all(&tmp);
-
             let mut blocked = false;
             let mut got = 0u32;
             with_config_guard(|| {
+                // 必须在 guard **内部**取路径：guard 会把 DG_DATA_DIR 指到
+                // 临时目录，拿外面的真实路径去占位，save 写的却是临时目录，
+                // 阻断手段根本没作用到被测路径上。
+                let tmp = Config::path().with_extension("ini.tmp");
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_dir_all(&tmp);
                 blocked = std::fs::create_dir_all(&tmp).is_ok();
                 let c = Config {
                     x: 4321, // 若真的写进去，guard 也会恢复
@@ -3583,7 +3587,6 @@ pub(crate) fn selftest() -> i32 {
                 got = config::last_save_err();
                 0
             });
-            let _ = std::fs::remove_dir_all(&tmp);
 
             rows.push((
                 "配置写入失败会被记下来（不是静默的 ok）",

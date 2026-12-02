@@ -14,9 +14,14 @@ use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT,
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HGDIOBJ, PAINTSTRUCT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, HCURSOR, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, SetCursor, SetTimer, TrackPopupMenu};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetWindowRect, HCURSOR, KillTimer, LoadCursorW,
+    MessageBoxW, PostMessageW, PostQuitMessage, SetCursor, SetTimer, TrackPopupMenu, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+};
 use crate::{autostart, clipboard, favorites, island};
-use crate::config::{self, Anim, Config, Mode, Orient, VStyle};
+use crate::config::{self, Anim, Config, Mode, Orient, TopmostMode, VStyle};
 use crate::config_ui;
 use crate::consts::*;
 use crate::util::*;
@@ -120,6 +125,17 @@ pub(crate) fn unregister_hotkeys(a: &App) {
     }
 }
 
+/// 把置顶落到三态之一。面板单选 / 热键循环 / 托盘菜单共用这一条路。
+fn set_topmost(a: &mut App, mode: TopmostMode) {
+    if a.cfg.topmost == mode {
+        return;
+    }
+    a.cfg.topmost = mode;
+    apply_topmost(a);
+    a.cfg.save();
+    toast(a, &format!("置顶：{}", mode.label()));
+}
+
 fn on_hotkey(a: &mut App, id: i32) {
     match id {
         HK_TOGGLE => set_visible(a, !a.cfg.visible),
@@ -176,9 +192,7 @@ fn on_hotkey(a: &mut App, id: i32) {
             render_and_present(a);
         }
         HK_TOPMOST => {
-            a.cfg.always_on_top = !a.cfg.always_on_top;
-            apply_topmost(a);
-            a.cfg.save();
+            set_topmost(a, a.cfg.topmost.next());
         }
         HK_QUOTES => {
             a.reload_library();
@@ -277,6 +291,125 @@ fn toast(a: &App, msg: &str) {
     }
 }
 
+/// 用户**必须看到**的提示：托盘可用就走气泡，托盘没挂上就退回一次对话框。
+///
+/// 确认类消息（换句 / 收藏 / 桌面适配）仍用 [`toast`]：那些失败不影响正确性，
+/// 托盘不可用时保持安静。这里只用于「设置没保存 / 热键被占 / 自启没生效」
+/// 这类**静默失败会让用户误以为成功**的情况。
+fn notify(a: &App, msg: &str) {
+    if a.headless {
+        return;
+    }
+    if a.tray_ok {
+        toast(a, msg);
+        return;
+    }
+    unsafe {
+        let text = wide(msg);
+        let title = wide("桌面格言");
+        MessageBoxW(
+            a.panel,
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
+}
+
+/// 消费一次「配置保存失败」，转成用户看得见的提示。
+///
+/// `Config::save()` 的调用点有几十处，逐个检查返回值既啰嗦又必然漏一处；
+/// 统一在这里消费静态错误码，任何一条保存路径失败都会在下一拍被播报。
+pub(crate) fn poll_save_error(a: &mut App) {
+    let err = config::take_save_err();
+    if err == 0 {
+        a.last_save_toast = 0;
+        return;
+    }
+    if err == a.last_save_toast {
+        return;
+    }
+    a.last_save_toast = err;
+    notify(
+        a,
+        &format!(
+            "配置保存失败（错误码 {err}）：本次修改可能不会保留。\
+             请检查 {} 是否可写。",
+            Config::path().display()
+        ),
+    );
+}
+
+/// 首次运行提示 + 启动期错误播报。只在真正的交互式启动里调用。
+pub(crate) fn startup_hints(a: &mut App) {
+    if a.headless {
+        return;
+    }
+    let mut msgs: Vec<String> = Vec::new();
+    let failed = HOTKEY_EXPECT.saturating_sub(a.hotkeys.len());
+    if failed > 0 {
+        let hint = if a.hotkey_err == 1409 {
+            "可能已有另一个实例在运行"
+        } else {
+            "可能被其他程序占用"
+        };
+        msgs.push(format!(
+            "{failed} 个全局热键注册失败（错误码 {}）：{hint}。\
+             仍可从托盘菜单操作；如托盘也没有，请先关闭占用热键的程序再重启。",
+            a.hotkey_err
+        ));
+    }
+    if !a.tray_ok {
+        msgs.push(format!(
+            "托盘图标创建失败（错误码 {}）。热键仍可使用，\
+             但「重新载入 / 退出」等菜单项暂时没有入口。",
+            a.tray_err
+        ));
+    }
+    // 注册表项在、但指向别的 exe：开机时启动的是旧位置，用户却以为自启正常。
+    // 这比「没开自启」更坏，必须每次启动都说，直到用户重新设置。
+    if autostart::is_stale() {
+        msgs.push(format!(
+            "开机自启指向旧路径，开机会启动错误的程序：{}。\n\
+             请从托盘菜单关闭再开启「开机自启」以修正。",
+            autostart::detail()
+        ));
+    }
+    if !a.cfg.tutorial_done {
+        a.cfg.tutorial_done = true;
+        a.cfg.save();
+        msgs.push(
+            "桌面格言已启动：\n\
+             · Ctrl+Alt+O 打开设置（字体 / 显示 / 外观 / 版式 / 动效）\n\
+             · Ctrl+Alt+E 进入布局模式，拖动 / 缩放挂件\n\
+             · Ctrl+Alt+H 显示或隐藏；Ctrl+Alt+P 切换置顶三态\n\
+             · 托盘图标右键有完整菜单；Ctrl+Alt+X 退出"
+                .to_string(),
+        );
+    }
+    if msgs.is_empty() {
+        return;
+    }
+    if a.tray_ok {
+        for m in msgs {
+            toast(a, &m);
+        }
+    } else {
+        // 托盘都没有时，气泡这条路不存在 —— 一次性把全部问题说清楚，
+        // 而不是连弹多个对话框。
+        let text = wide(&msgs.join("\n\n"));
+        let title = wide("桌面格言");
+        unsafe {
+            MessageBoxW(
+                a.panel,
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 收藏
 
 /// 重载格言库之后，`qi` 该落在哪。
@@ -371,6 +504,13 @@ fn show_menu(a: &mut App) {
         }
 
         menu_add(menu, MI_TOGGLE, "显示 / 隐藏  (Ctrl+Alt+H)", a.cfg.visible, true);
+        menu_add(
+            menu,
+            MI_TOPMOST,
+            &format!("置顶：{}（点击切换）  (Ctrl+Alt+P)", a.cfg.topmost.label()),
+            a.cfg.topmost == TopmostMode::Always,
+            true,
+        );
         // 灵动岛是**另一个功能**，不是格言的一种形态 —— 所以它是独立一项，
         // 与「显示/隐藏格言」并列，勾选态读它自己的开关。
         menu_add(
@@ -619,18 +759,28 @@ pub(crate) fn on_menu(a: &mut App, cmd: u32) {
         MI_OP_UP => bump_opacity(a, 12),
         MI_OP_DOWN => bump_opacity(a, -12),
         MI_TOPMOST => {
-            a.cfg.always_on_top = !a.cfg.always_on_top;
-            apply_topmost(a);
-            a.cfg.save();
+            set_topmost(a, a.cfg.topmost.next());
         }
+        MI_TOPMOST_ALWAYS => set_topmost(a, TopmostMode::Always),
+        MI_TOPMOST_DESKTOP => set_topmost(a, TopmostMode::DesktopOnly),
+        MI_TOPMOST_OFF => set_topmost(a, TopmostMode::Off),
         MI_AUTOSTART => {
             // 注册表是唯一状态源：菜单勾选态每次开菜单都重读，
             // 这里按「读到的真实状态」取反，而不是按 cfg（cfg 里根本没有这项）。
             let on = !autostart::enabled();
             if autostart::apply(on) {
                 a.autostart_err = 0;
+                toast(a, if on { "已开启开机自启" } else { "已关闭开机自启" });
             } else {
                 a.autostart_err = autostart::last_err();
+                notify(
+                    a,
+                    &format!(
+                        "开机自启设置失败（错误码 {}）：注册表写入被拒绝。\
+                         可稍后重试，或用任务计划程序手动添加。",
+                        a.autostart_err
+                    ),
+                );
             }
         }
         MI_AUTOHIDE => {
@@ -1412,6 +1562,16 @@ unsafe fn panel_proc_inner(
             0
         }
 
+        // DWM 重启 / 主题切换会丢弃分层窗口的表面。样式位还在、窗口也「可见」，
+        // 但屏幕上什么都没有 —— 必须重新提交一帧，并重挂毛玻璃。
+        WM_DWMCOMPOSITIONCHANGED => {
+            apply_glass(a);
+            apply_topmost(a);
+            a.dirty = true;
+            render_and_present(a);
+            0
+        }
+
         // 拖到另一块 DPI 不同的屏：字号与窗口必须一起换挡，
         // 否则不是字变小就是版式挤爆。`lparam` 里是系统建议的矩形，
         // 这里不采纳 —— 我们的尺寸由自己的缩放规则决定，采納它等于
@@ -1482,6 +1642,12 @@ unsafe fn text_proc_inner(
         }
         // 文字窗口恒穿透：它只负责显示，绝不参与命中
         WM_NCHITTEST => HTTRANSPARENT,
+        WM_DWMCOMPOSITIONCHANGED => {
+            apply_topmost(a);
+            a.dirty = true;
+            render_and_present(a);
+            0
+        }
         WM_CLOSE => {
             quit(a);
             0

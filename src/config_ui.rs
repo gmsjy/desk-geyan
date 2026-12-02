@@ -51,13 +51,14 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
     EnumFontFamiliesExW, ETO_CLIPPED, ExtTextOutW, FillRect, FrameRect, GetDC, GetGlyphIndicesW,
     GetMonitorInfoW, GetSysColor, GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect,
-    MapWindowPoints,
+    MapWindowPoints, MonitorFromWindow,
     MonitorFromPoint, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, COLOR_GRAYTEXT,
     COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, HBRUSH, HDC, HFONT,
     HGDIOBJ, LOGFONTW, MONITORINFO, PAINTSTRUCT, TEXTMETRICW,
 };
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_SELECTED, ODT_LISTBOX,
+    SetScrollInfo, BST_CHECKED, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_SELECTED,
+    ODT_LISTBOX,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
@@ -72,7 +73,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, LBN_SELCHANGE, LB_ADDSTRING,
     LB_GETCURSEL, LB_SETCURSEL, LB_SETITEMHEIGHT, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT,
     LBS_NOTIFY, LBS_OWNERDRAWFIXED, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW,
-    WM_COMMAND, WM_CREATE,
+    SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS, SIF_RANGE, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
+    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+    WM_COMMAND, WM_CREATE, WM_MOUSEWHEEL, WM_VSCROLL,
     WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_GETMINMAXINFO, WM_MEASUREITEM,
     WM_SETFONT, WM_SETICON, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
     WS_OVERLAPPEDWINDOW, WS_VSCROLL,
@@ -87,13 +90,14 @@ use crate::app::{
     MI_OP_UP, MI_ORIENT_BASE, MI_PAUSE, MI_FAV_ONLY, MI_PREV, MI_QUOTE, MI_QUOTE_COLOR,
     MI_QUOTE_DOWN, MI_QUOTE_UP, MI_RELOAD, MI_RESET, MI_SCALE_DOWN, MI_SCALE_UP, MI_SECONDS,
     MI_SHADOW, MI_SHRINK_FIT, MI_SPACING_DOWN, MI_SPACING_UP, MI_SPEED_DOWN, MI_SPEED_UP,
-    MI_TEXT, MI_TOGGLE, MI_TOPMOST, MI_VSTYLE_BASE, MI_ISLAND, MI_ISLAND_UNREAD, MI_DESK_FIT,
+    MI_TEXT, MI_TOGGLE, MI_TOPMOST_ALWAYS, MI_TOPMOST_DESKTOP, MI_TOPMOST_OFF, MI_VSTYLE_BASE,
+    MI_ISLAND, MI_ISLAND_UNREAD, MI_DESK_FIT,
     MI_ISLAND_ACCENT_COLOR, MI_ISLAND_BODY_COLOR, MI_ISLAND_DOT_COLOR, MI_ISLAND_H_DOWN,
     MI_ISLAND_H_UP, MI_ISLAND_PEEK_DOWN, MI_ISLAND_PEEK_UP,
     MI_ISLAND_ITEM_BASE, MI_ISLAND_KEEP, MI_ISLAND_OP_DOWN, MI_ISLAND_OP_UP,
     MI_ISLAND_ROT_DOWN, MI_ISLAND_ROT_UP, MI_ISLAND_W_DOWN, MI_ISLAND_W_UP,
 };
-use crate::config::{self, Anim, Mode, Orient, VStyle, FONT_PRESETS};
+use crate::config::{self, Anim, Mode, Orient, TopmostMode, VStyle, FONT_PRESETS};
 use crate::consts::*;
 use crate::gfx;
 use crate::util::{fmt_color, trace, wide};
@@ -130,7 +134,9 @@ const LIST_W: i32 = 340;
 /// 设置区行高 / 分组标题高度
 const ROW_H: i32 = 28;
 const SEC_H: i32 = 20;
-const SEC_GAP: i32 = 6;
+/// 分组标题与上一行之间的间隙。默认客户区只有 664 逻辑像素，而表格需求
+/// 是 685 —— 6 个分组各收 4px 正好把最后一行救回可视区，默认状态不必滚动。
+const SEC_GAP: i32 = 2;
 /// 控件比行高矮一点，垂直居中
 const CTL_INSET_Y: i32 = 3;
 /// 数值行内部：标签 / [−] / 值 / [+]
@@ -156,6 +162,9 @@ const PREVIEW_H: i32 = 120;
 const BTN_H: i32 = 28;
 const BTN_W_FONT_DEFAULT: i32 = 200;
 const CLIENT_W: i32 = 800;
+/// 默认客户区高度。表格需求（当前约 661px）必须放得下，所以分组间距
+/// 从 6 收到 2；否则一打开就出现滚动条，或者最后一行被静默切掉。
+/// 704 在 1080p、150% 下会被工作区限高，反而破坏跨屏等比，因此不再加大。
 const CLIENT_H: i32 = 664;
 /// 窗口**最小客户区**尺寸：比这个小，设置区就会排不下（最后一行被切掉，
 /// 数值行的 `[+]` 也会被挤出行外）—— 与其让用户看到半截界面，不如不许缩到那么小。
@@ -335,7 +344,11 @@ fn table(page: Page) -> Vec<W> {
             act(MI_DESK_FIT, "桌面适配", 2),
             // ---- 窗口与行为
             sec("窗口与行为"),
-            chk(MI_TOPMOST, "总在最前", 2),
+            // 三态：始终 / 仅桌面 / 关闭。三个单选正好一行（2+2+2），
+            // 换掉原来的单个复选框不会增加面板高度。
+            rad(MI_TOPMOST_ALWAYS, "始终置顶", 2),
+            rad(MI_TOPMOST_DESKTOP, "仅桌面", 2),
+            rad(MI_TOPMOST_OFF, "关闭置顶", 2),
             chk(MI_AUTOHIDE, "全屏时隐藏", 2),
             chk(MI_AUTOSTART, "开机自启", 2),
             chk(MI_LAYOUT, "布局模式（可拖动 / 缩放）", 3),
@@ -522,6 +535,12 @@ pub struct ConfigUi {
     dpi: u32,
     /// 当前显示的是哪一页
     page: Page,
+    /// 设置区垂直滚动偏移（物理像素，0 = 顶部）。左列字体列表有自己的滚动条，
+    /// 这里只滚右侧的设置表格。
+    scroll: i32,
+    /// 当前页设置内容的总高度（物理像素，含底部留白）。`clamp_scroll` 用它，
+    /// 滚轮 / 滚动条都从这一个数出发。
+    content_h: i32,
     /// 左列那个「切到另一页」的按钮
     btn_page: HWND,
 }
@@ -548,6 +567,8 @@ impl Default for ConfigUi {
             preview_rc: unsafe { zeroed() },
             dpi: 100,
             page: Page::Widget,
+            scroll: 0,
+            content_h: 0,
             btn_page: null_mut(),
         }
     }
@@ -833,7 +854,6 @@ fn read_bool(a: &App, cmd: u32) -> bool {
         MI_QUOTE => c.show_quote,
         MI_SECONDS => c.seconds,
         MI_SHADOW => c.shadow,
-        MI_TOPMOST => c.always_on_top,
         MI_AUTOHIDE => c.auto_hide_fs,
         MI_LAYOUT => c.layout_mode,
         MI_PAUSE => c.paused,
@@ -864,6 +884,15 @@ fn read_radio(a: &App, cmd: u32) -> bool {
     }
     if cmd == MI_TEXT {
         return c.mode == Mode::TextOnly;
+    }
+    if cmd == MI_TOPMOST_ALWAYS {
+        return c.topmost == TopmostMode::Always;
+    }
+    if cmd == MI_TOPMOST_DESKTOP {
+        return c.topmost == TopmostMode::DesktopOnly;
+    }
+    if cmd == MI_TOPMOST_OFF {
+        return c.topmost == TopmostMode::Off;
     }
     if (MI_ORIENT_BASE..MI_ORIENT_BASE + 2).contains(&cmd) {
         return c.orient == Orient::all()[(cmd - MI_ORIENT_BASE) as usize];
@@ -1106,10 +1135,22 @@ unsafe fn layout_children(c: &mut ConfigUi, cw: i32, ch: i32) {
     // 两页的控件都存在于同一个 `ctls` 里，顺序是「先整页 Widget、再整页 Island」。
     // 所以这里**按页取各自的槽位**，页内再按顺序配对 —— 不能用全局下标，
     // 否则第二页的控件会被摆到第一页的坐标上去（隐藏着看不出来，一显形就全乱）。
+    //
+    // 内容高于客户区时只滚右侧设置区：左列（字体列表 / 预览）有自己的滚动条，
+    // 跟着整页滚会让「字体列表」在设置区滚动时跑出屏幕。
+    let cur_slots = slots(cw, ch, k, c.page);
+    c.content_h = cur_slots.iter().map(|s| s.rc.bottom).max().unwrap_or(0) + c.sp(PAD);
+    let max_scroll = (c.content_h - ch).max(0);
+    // 窗口变高 / 切页 / DPI 变化后原来的偏移可能已经越界，先夹回来。
+    c.scroll = c.scroll.clamp(0, max_scroll);
+
     for page in Page::ALL {
+        let off = if page == c.page { c.scroll } else { 0 };
         let mut it = c.ctls.iter_mut().filter(|x| x.page == page);
-        for slot in slots(cw, ch, k, page).into_iter() {
+        for mut slot in slots(cw, ch, k, page).into_iter() {
             let Some(ctl) = it.next() else { break };
+            slot.rc.top -= off;
+            slot.rc.bottom -= off;
             ctl.rc = slot.rc;
             if ctl.hwnd.is_null() {
                 continue;
@@ -1124,6 +1165,7 @@ unsafe fn layout_children(c: &mut ConfigUi, cw: i32, ch: i32) {
             );
         }
     }
+    update_scrollbar(c, ch);
 
     // ---- 左列：标题 → 字体列表 → [恢复默认字体] → 预览
     // 全部走 `sp()`：这里是物理像素，不换算的话 150% 屏上列表只有半列宽。
@@ -1154,6 +1196,43 @@ unsafe fn layout_children(c: &mut ConfigUi, cw: i32, ch: i32) {
     };
 }
 
+/// 把滚动范围 / 页大小 / 当前位置交给系统滚动条。
+///
+/// 没有可滚内容时 `nMax == nPage - 1`，Windows 会把滑块画成「满格且不可拖」，
+/// 不会出现一个能拖动却什么都不动的假滚动条。
+unsafe fn update_scrollbar(c: &ConfigUi, ch: i32) {
+    if c.hwnd.is_null() {
+        return;
+    }
+    let mut si: SCROLLINFO = zeroed();
+    si.cbSize = size_of::<SCROLLINFO>() as u32;
+    // `SIF_DISABLENOSCROLL`：没有可滚内容时**保留滚动条位置**（画成禁用），
+    // 而不是让它自动消失。滚动条一显一隐会改变客户区宽度（17px / 26px），
+    // 窗口尺寸预算与跨屏 DPI 等比都会跟着抖；常驻反而稳定、也更容易发现。
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL;
+    si.nMin = 0;
+    si.nMax = c.content_h.max(ch).max(1) - 1;
+    si.nPage = ch.max(1) as u32;
+    si.nPos = c.scroll;
+    SetScrollInfo(c.hwnd, SB_VERT, &si, 1);
+}
+
+/// 设置区滚动到 `new_pos`（物理像素）。越界自动夹取；位置没变时不做任何事，
+/// 避免滚轮停在边界上还反复重排全部控件。
+unsafe fn scroll_settings(c: &mut ConfigUi, ch: i32, new_pos: i32) {
+    let max_scroll = (c.content_h - ch).max(0);
+    let next = new_pos.clamp(0, max_scroll);
+    if next == c.scroll || c.hwnd.is_null() {
+        return;
+    }
+    c.scroll = next;
+    let mut cli: RECT = zeroed();
+    if GetClientRect(c.hwnd, &mut cli) != 0 {
+        layout_children(c, cli.right, cli.bottom);
+    }
+    InvalidateRect(c.hwnd, null(), 1);
+}
+
 // ---------------------------------------------------------------- 打开 / 关闭
 
 /// 百分数 DPI（100 = 96 dpi）→ `adjust_window_rect_for_dpi` 要的原始值。
@@ -1178,15 +1257,26 @@ unsafe fn window_size_for_client(lw: i32, lh: i32, k: f32, dpi_raw: u32) -> (i32
     };
     if crate::ffi::adjust_window_rect_for_dpi(
         &mut rc,
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_VSCROLL,
         WS_EX_APPWINDOW,
         0,
         dpi_raw,
     )
     .is_none()
     {
-        AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, 0, WS_EX_APPWINDOW);
+        AdjustWindowRectEx(
+            &mut rc,
+            WS_OVERLAPPEDWINDOW | WS_VSCROLL,
+            0,
+            WS_EX_APPWINDOW,
+        );
     }
+    // `AdjustWindowRectEx(ForDpi)` **不把 WS_VSCROLL 的宽度算进去**。
+    // 不补这 17px（150% 屏约 26px），客户区就会从 800 缩成 783，
+    // 「跨屏 DPI 等比」断言会在 150% 上差出 25px —— 那不是缩放错了，
+    // 是宽度预算少算了滚动条。
+    let sb = ((17.0 * dpi_raw as f32 / 96.0).round() as i32).max(0);
+    rc.right += sb;
     (rc.right - rc.left, rc.bottom - rc.top)
 }
 
@@ -1248,8 +1338,16 @@ pub fn open(a: &mut App) {
             .unwrap_or(100)
             .clamp(48, 480) as u32;
         let k0 = dpi0 as f32 / 100.0;
-        let style = WS_OVERLAPPEDWINDOW;
+        // WS_VSCROLL：右侧设置区的垂直滚动条。放在**顶层窗口**上而不是
+        // 自绘一个，是为了直接拿到系统的拖拽 / 翻页 / 键盘行为。
+        let style = WS_OVERLAPPEDWINDOW | WS_VSCROLL;
         let (ww, wh) = window_size_for_client(CLIENT_W, CLIENT_H, k0, raw_dpi(dpi0));
+        // 高 DPI 屏上 800×664 逻辑尺寸会变成 1600×1328 物理像素，直接超出
+        // 1080p 工作区。建窗前先按工作区限高（宽度同理），剩下的内容交给滚动条。
+        let wa0 = cursor_work_area();
+        let max_h = (wa0.bottom - wa0.top - 32).max(320);
+        let max_w = (wa0.right - wa0.left - 16).max(320);
+        let (ww, wh) = (ww.min(max_w), wh.min(max_h));
         let (x, y) = place_on_cursor_screen(ww, wh);
 
         let title = wide("desk-geyan 设置");
@@ -1281,6 +1379,10 @@ pub fn open(a: &mut App) {
         let k = a.config.scale();
         if (k - k0).abs() > f32::EPSILON {
             let (ww, wh) = window_size_for_client(CLIENT_W, CLIENT_H, k, raw_dpi(a.config.dpi));
+            let wa = cursor_work_area();
+            let max_h = (wa.bottom - wa.top - 32).max(320);
+            let max_w = (wa.right - wa.left - 16).max(320);
+            let (ww, wh) = (ww.min(max_w), wh.min(max_h));
             let (x, y) = place_on_cursor_screen(ww, wh);
             SetWindowPos(h, null_mut(), x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
             // 同上：`SetWindowPos` 带出的 WM_SIZE 也被闸门挡掉了，得显式重排一次。
@@ -1295,6 +1397,10 @@ pub fn open(a: &mut App) {
         SendMessageW(h, WM_SETICON, 0, icon_small as LPARAM); // ICON_SMALL
         SendMessageW(h, WM_SETICON, 1, icon_big as LPARAM); // ICON_BIG
         bring_to_front(h);
+        // 焦点给面板本身而不是字体列表：这样滚轮先到父窗口，由它按光标
+        // 位置决定「滚列表还是滚设置区」。列表拿到焦点时，光标停在设置区
+        // 上滚轮也会去翻字体，用户会觉得「滚错了地方」。
+        SetFocus(h);
         trace(
             "cfg",
             &format!(
@@ -1390,14 +1496,14 @@ pub fn close(a: &mut App) {
 ///
 /// 为什么要靠下：挂件默认待在右上角，设置面板是要一边改一边看挂件的 ——
 /// 摆在正中很容易把挂件整块盖住，那就成了盲改。
-fn place_on_cursor_screen(ww: i32, wh: i32) -> (i32, i32) {
+fn cursor_work_area() -> RECT {
     unsafe {
         let mut pt: POINT = zeroed();
         GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
-        let wa = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
             mi.rcWork
         } else {
             RECT {
@@ -1406,7 +1512,13 @@ fn place_on_cursor_screen(ww: i32, wh: i32) -> (i32, i32) {
                 right: GetSystemMetrics(SM_CXSCREEN).max(1024),
                 bottom: GetSystemMetrics(SM_CYSCREEN).max(768),
             }
-        };
+        }
+    }
+}
+
+fn place_on_cursor_screen(ww: i32, wh: i32) -> (i32, i32) {
+    let wa = cursor_work_area();
+    {
         // 全部用**绝对屏幕坐标**。旧实现先把 y 算成「相对工作区顶部」，
         // 又加了一次 `wa.top`，顶部任务栏或副屏（top > 0）时面板会向下偏移。
         let x = (wa.left + ((wa.right - wa.left) - ww) / 2)
@@ -1944,10 +2056,13 @@ pub fn ctl_count(a: &App) -> usize {
 /// 关键是**走真正的窗口过程**（`config_proc` → 重建字体 → 换挡布局），
 /// 而不是去调布局函数 —— 后者已经被单元级断言覆盖，这里要验的是接线。
 ///
-/// 建议矩形按**实测边框**反推：`客户区 = CLIENT_W×k` 是系统真换屏时会给出的值
-/// （它按逻辑尺寸不变来算），但边框那几像素只有量了才知道 ——
-/// 这里并没有真的换屏，显示器还是原来那块，自己拿 96 dpi 去推边框会差 20 多 px，
-/// 于是「客户区本该 800 宽」变成 794，所有等比断言跟着一起假红。
+/// 建议矩形按**实测边框**反推：这是合成 `WM_DPICHANGED` 与真实换屏的区别 ——
+/// 测试没有真的把窗口搬到另一块屏，系统不会重算非客户区，`窗口宽 - 客户区宽`
+/// 在 100% / 150% / 200% 下始终是同一组物理像素。拿目标 DPI 的理论边框去算
+/// 反而会多留一截，客户区变成 1215 而不是 1200。
+///
+/// 滚动条用 `SIF_DISABLENOSCROLL` 常驻，因此这 17px 也稳定地包含在 `fx` 里，
+/// 不会再出现「上一档有滚动条、下一档没有」的抖动。
 ///
 /// 返回换挡后的客户区尺寸 `(w, h)`；窗口没开时返回 `None`。
 pub fn test_dpi_change(a: &mut App, pct: u32) -> Option<(i32, i32)> {
@@ -1962,12 +2077,22 @@ pub fn test_dpi_change(a: &mut App, pct: u32) -> Option<(i32, i32)> {
             return None;
         }
     }
-    // 边框 / 标题栏占掉的物理像素：窗口尺寸减客户区尺寸
+    // 仅用于 trace：看看当前窗口 / 客户区差多少。
     let fx = (win.right - win.left) - cli.right;
     let fy = (win.bottom - win.top) - cli.bottom;
     let k = pct.clamp(48, 480) as f32 / 100.0;
     let ww = (CLIENT_W as f32 * k).round() as i32 + fx;
     let wh = (CLIENT_H as f32 * k).round() as i32 + fy;
+    trace(
+        "cfg",
+        &format!(
+            "test_dpi_change pct={pct} win={}x{} cli={}x{} fx={fx} fy={fy} → {ww}x{wh}",
+            win.right - win.left,
+            win.bottom - win.top,
+            cli.right,
+            cli.bottom
+        ),
+    );
     // 建议矩形保持左上角不动（挪位会看起来像面板自己漂移了）
     let rc = RECT {
         left: win.left,
@@ -2004,6 +2129,53 @@ pub fn test_client(a: &App) -> Option<(i32, i32)> {
         return None;
     }
     Some((rc.right, rc.bottom))
+}
+
+/// **仅供自检**：把面板压到「排不下」的高度，再真发一条 `WM_VSCROLL(SB_BOTTOM)`，
+/// 返回 `(滚动前内容底, 滚动后内容底, 客户区高)`。
+///
+/// 窄屏 / 高 DPI 下用户拿不到完整高度时，最后一行不能既排不下又滚不到 ——
+/// 那等于从界面上消失。这里走真实消息路径，不直接改 `scroll` 字段。
+pub fn test_scroll_to_bottom(a: &mut App) -> Option<(i32, i32, i32)> {
+    let hwnd = a.config.hwnd;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut win: RECT = unsafe { zeroed() };
+    let mut cli: RECT = unsafe { zeroed() };
+    unsafe {
+        if GetWindowRect(hwnd, &mut win) == 0 || GetClientRect(hwnd, &mut cli) == 0 {
+            return None;
+        }
+        let ch = (MIN_TRACK_H / 2).max(a.config.sp(ROW_H) * 4);
+        let fy = (win.bottom - win.top) - cli.bottom;
+        if SetWindowPos(
+            hwnd,
+            null_mut(),
+            win.left,
+            win.top,
+            win.right - win.left,
+            ch + fy,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        ) == 0
+        {
+            return None;
+        }
+    }
+    let content_bottom = |a: &App| {
+        a.config
+            .ctls
+            .iter()
+            .filter(|c| !c.hwnd.is_null())
+            .map(|c| c.rc.bottom)
+            .max()
+            .unwrap_or(0)
+    };
+    let before = content_bottom(a);
+    unsafe { SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM as WPARAM, 0) };
+    let after = content_bottom(a);
+    let ch = test_client(a)?.1;
+    Some((before, after, ch))
 }
 
 /// **仅供自检**：设置区每个控件当前的矩形（客户端坐标，物理像素）。
@@ -2496,6 +2668,48 @@ unsafe fn config_proc_inner(
             0
         }
 
+        // 设置区滚动。左列字体列表有自己的滚动条，两者互不干扰：
+        // 系统滚动条（lParam == 0）滚的是右侧表格。
+        WM_VSCROLL => {
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let ch = rc.bottom;
+            let code = (wparam & 0xFFFF) as i32;
+            let line = a.config.sp(ROW_H);
+            let page = (ch - line).max(line * 2);
+            let target = match code {
+                SB_LINEUP => a.config.scroll - line,
+                SB_LINEDOWN => a.config.scroll + line,
+                SB_PAGEUP => a.config.scroll - page,
+                SB_PAGEDOWN => a.config.scroll + page,
+                SB_TOP => 0,
+                SB_BOTTOM => a.config.content_h,
+                SB_THUMBTRACK | SB_THUMBPOSITION => ((wparam >> 16) as i16) as i32,
+                _ => a.config.scroll,
+            };
+            scroll_settings(&mut a.config, ch, target);
+            0
+        }
+
+        // 滚轮：光标在字体列表上就交给列表（用户想翻字体），否则滚设置区。
+        WM_MOUSEWHEEL => {
+            let mut pt: POINT = zeroed();
+            let mut lr: RECT = zeroed();
+            GetCursorPos(&mut pt);
+            if !a.config.list.is_null() && GetWindowRect(a.config.list, &mut lr) != 0 {
+                if pt.x >= lr.left && pt.x < lr.right && pt.y >= lr.top && pt.y < lr.bottom {
+                    return SendMessageW(a.config.list, WM_MOUSEWHEEL, wparam, lparam);
+                }
+            }
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let delta = ((wparam >> 16) as i16) as i32;
+            let step = a.config.sp(ROW_H) * 3;
+            let target = a.config.scroll - delta * step / 120;
+            scroll_settings(&mut a.config, rc.bottom, target);
+            0
+        }
+
         WM_GETMINMAXINFO => {
             // 常量是**逻辑**客户区尺寸，系统要的是**含标题栏与边框的物理**
             // 跟踪尺寸。三步都不能省：先乘 UI 倍率，再按窗口所在屏的 DPI
@@ -2513,6 +2727,17 @@ unsafe fn config_proc_inner(
             );
             let mm = unsafe { &mut *(lparam as *mut MinMaxInfo) };
             mm.pt_min_track = POINT { x: ww, y: wh };
+            // 小屏 / 高 DPI 下「最小尺寸」本身可能比工作区还高。允许窗口再小，
+            // 排不下的部分由右侧滚动条兜住 —— 用户至少拿得到一个能操作的窗口。
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let work_w = (mi.rcWork.right - mi.rcWork.left).max(320);
+                let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(240);
+                mm.pt_min_track.x = mm.pt_min_track.x.min(work_w);
+                mm.pt_min_track.y = mm.pt_min_track.y.min(work_h);
+            }
             0
         }
 
@@ -2536,14 +2761,29 @@ unsafe fn config_proc_inner(
             // 采纳系统建议的矩形：它是按「保持逻辑尺寸不变」算出来的，
             // 正好等于「客户区还是 CLIENT_W × CLIENT_H 个逻辑像素」。
             let rc = unsafe { &*(lparam as *const RECT) };
+            // 系统建议的矩形按「逻辑尺寸不变」算，可能比目标屏工作区还大
+            // （200% 缩放下很常见）。先夹进工作区，否则窗口下半截在屏幕外，
+            // 用户连滚动条都看不到。夹小之后内容由滚动条兜住。
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let work = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                mi.rcWork
+            } else {
+                RECT { left: 0, top: 0, ..*rc }
+            };
+            let w = (rc.right - rc.left).min((work.right - work.left).max(320));
+            let h = (rc.bottom - rc.top).min((work.bottom - work.top).max(240));
+            let x = rc.left.clamp(work.left, (work.right - w).max(work.left));
+            let y = rc.top.clamp(work.top, (work.bottom - h).max(work.top));
             unsafe {
                 SetWindowPos(
                     hwnd,
                     null_mut(),
-                    rc.left,
-                    rc.top,
-                    (rc.right - rc.left).max(1),
-                    (rc.bottom - rc.top).max(1),
+                    x,
+                    y,
+                    w.max(1),
+                    h.max(1),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 // ⚠️ 不能指望 `SetWindowPos` 带出的 `WM_SIZE` 去重排：
@@ -2608,7 +2848,13 @@ unsafe fn config_proc_inner(
                 }
             } else if id == ID_BTN_PAGE && code == BN_CLICKED {
                 a.config.page = a.config.page.other();
+                // 两页高度不同，沿用上一页的滚动偏移会出现「切过去就在半截」。
+                a.config.scroll = 0;
                 apply_page(&mut a.config);
+                let mut cli: RECT = zeroed();
+                if GetClientRect(hwnd, &mut cli) != 0 {
+                    layout_children(&mut a.config, cli.right, cli.bottom);
+                }
                 // 分组标题是自绘的（`paint` 里按当前页的槽位画），必须整窗重画
                 InvalidateRect(hwnd, null(), 1);
             } else if id == ID_BTN_FONT_DEFAULT && code == BN_CLICKED {

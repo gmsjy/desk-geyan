@@ -34,20 +34,73 @@ use crate::consts::*;
 
 // ---------------------------------------------------------------- 拖动链路端到端
 
-/// 把配置快照起来，跑完原样写回。`--probe` / `--dragtest` 都必须零副作用，
-/// 否则「测一下」就把用户摆好的位置带偏了。
+/// 让诊断命令在**临时数据目录**里跑，跑完整个目录删掉。
+///
+/// 旧实现是「先备份 config.ini，`f()` 返回后写回」。它在正常退出时够用，
+/// 但 `panic = "abort"` 下没有栈展开 —— `f()` 崩了就没有「返回后」，
+/// 用户配置会停在测试写到一半的状态（2026-12-02 真发生过：`--probe`
+/// 崩溃把测试配置写进了 `%APPDATA%\DeskGeyan\config.ini`）。
+///
+/// 改成换目录之后，用户的 `%APPDATA%` 从头到尾**没被打开过写句柄**，
+/// 崩在第几行都不可能污染它。RAII 只负责恢复环境变量和清临时目录，
+/// 即使 Drop 没跑到（abort / 断电），最坏也只是留下一个临时目录。
 pub(crate) fn with_config_guard<F: FnOnce() -> i32>(f: F) -> i32 {
-    let path = Config::path();
-    let backup = std::fs::read_to_string(&path).ok();
-    let code = f();
-    match &backup {
-        Some(text) => {
-            let _ = std::fs::write(&path, text);
-        }
-        None => {
-            let _ = std::fs::remove_file(&path);
+    struct Guard {
+        old_data: Option<std::ffi::OsString>,
+        old_diag: Option<std::ffi::OsString>,
+        tmp: std::path::PathBuf,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            match &self.old_data {
+                Some(v) => std::env::set_var("DG_DATA_DIR", v),
+                None => std::env::remove_var("DG_DATA_DIR"),
+            }
+            match &self.old_diag {
+                Some(v) => std::env::set_var("DG_DIAGNOSTIC", v),
+                None => std::env::remove_var("DG_DIAGNOSTIC"),
+            }
+            let _ = std::fs::remove_dir_all(&self.tmp);
         }
     }
+
+    // 必须在改环境变量**之前**取用户目录与配置路径。
+    let src_dir = crate::util::data_dir();
+    let src_cfg = Config::path();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "desk-geyan-diag-{}-{stamp}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    // 配置要复制：诊断看的是用户当前设置，但所有写入都落在临时目录。
+    if src_cfg.exists() {
+        let _ = std::fs::copy(&src_cfg, tmp.join("config.ini"));
+    }
+    // 自定义格言 / 收藏夹也复制一份（只取顶层文件；events 子目录与诊断无关）。
+    let _ = std::fs::copy(src_dir.join("quotes.txt"), tmp.join("quotes.txt"));
+    let _ = std::fs::create_dir_all(tmp.join("quotes"));
+    if let Ok(rd) = std::fs::read_dir(src_dir.join("quotes")) {
+        for entry in rd.flatten() {
+            if entry.path().is_file() {
+                let _ = std::fs::copy(entry.path(), tmp.join("quotes").join(entry.file_name()));
+            }
+        }
+    }
+
+    let guard = Guard {
+        old_data: std::env::var_os("DG_DATA_DIR"),
+        old_diag: std::env::var_os("DG_DIAGNOSTIC"),
+        tmp,
+    };
+    std::env::set_var("DG_DATA_DIR", &guard.tmp);
+    std::env::set_var("DG_DIAGNOSTIC", "1");
+    let code = f();
+    drop(guard);
     code
 }
 

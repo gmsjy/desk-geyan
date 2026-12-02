@@ -11,8 +11,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, MONITORINFO, MonitorFromPoint};
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, GetWindowLongPtrW, LoadCursorW, RegisterClassW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WNDCLASSW};
-use crate::config::Config;
+use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, IsWindowVisible, LoadCursorW, RegisterClassW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WNDCLASSW};
+use crate::config::{Config, TopmostMode};
 use crate::ffi::{AccentPolicy, WinCompAttrData, set_window_composition_attribute};
 use crate::consts::*;
 use crate::util::*;
@@ -148,8 +148,12 @@ pub(crate) unsafe fn create_panel(a: &App) -> Option<HWND> {
     RegisterClassW(&wc);
 
     let title = wide("DeskGeyan");
+    let ex = WS_EX_TOOLWINDOW
+        | WS_EX_NOACTIVATE
+        | WS_EX_TRANSPARENT
+        | if desired_topmost(a) { WS_EX_TOPMOST } else { 0 };
     let h = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+        ex,
         cls.as_ptr(),
         title.as_ptr(),
         WS_POPUP | WS_VISIBLE,
@@ -188,10 +192,15 @@ pub(crate) unsafe fn create_text(a: &App) -> Option<HWND> {
     RegisterClassW(&wc);
 
     let title = wide("DeskGeyanText");
+    let ex = WS_EX_TOOLWINDOW
+        | WS_EX_NOACTIVATE
+        | WS_EX_LAYERED
+        | WS_EX_TRANSPARENT
+        | if desired_topmost(a) { WS_EX_TOPMOST } else { 0 };
     let h = CreateWindowExW(
         // WS_EX_TRANSPARENT 在文字窗口上是**恒定**的：它永远只负责显示，
         // 鼠标一律交给下面的底板窗口处理，绝无可能挡住用户的点击。
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        ex,
         cls.as_ptr(),
         title.as_ptr(),
         WS_POPUP | WS_VISIBLE,
@@ -211,10 +220,57 @@ pub(crate) unsafe fn create_text(a: &App) -> Option<HWND> {
     }
 }
 
+fn window_class(h: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// 前台是不是「桌面 / 任务栏」这类不属于任何应用窗口的表面。
+///
+/// 判据只认几个稳定的 shell 类名，不猜进程名 —— 猜错会把用户正在用的窗口
+/// 当成桌面，挂件在「仅桌面」模式下就会一直压着它。
+fn is_desktop_surface(h: HWND) -> bool {
+    if h.is_null() {
+        return true;
+    }
+    matches!(
+        window_class(h).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+/// 「仅桌面」模式下，当前是否有普通应用窗口在前台。
+///
+/// 本程序自己的窗口（挂件 / 岛 / 托盘菜单属主 / 设置面板）**不算** ——
+/// 用户按 `Ctrl+Alt+O` 调设置时，挂件要留在设置面板上方，才能一边改一边看效果。
+pub(crate) fn foreground_is_app_window(a: &App) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() || is_desktop_surface(fg) {
+        return false;
+    }
+    let cfg = a.config.hwnd_handle();
+    if fg == a.panel || fg == a.text || fg == a.menu_host || fg == a.island.hwnd || fg == cfg {
+        return false;
+    }
+    true
+}
+
+/// 当前配置下挂件「应该」在不在 TOPMOST 带里。
+///
+/// 这是三态语义的唯一出口：创建窗口、热键切换、托盘菜单、2 秒守卫都读它。
+pub(crate) fn desired_topmost(a: &App) -> bool {
+    match a.cfg.topmost {
+        TopmostMode::Always => true,
+        TopmostMode::DesktopOnly => !foreground_is_app_window(a),
+        TopmostMode::Off => false,
+    }
+}
+
 /// 底板窗口在文字窗口**下面**紧贴一层
-pub(crate) fn raise_pair(a: &App) {
+pub(crate) fn raise_pair(a: &App, topmost: bool) {
     unsafe {
-        let after = if a.cfg.always_on_top {
+        let after = if topmost {
             HWND_TOPMOST as *mut c_void
         } else {
             HWND_NOTOPMOST as *mut c_void
@@ -250,11 +306,38 @@ pub(crate) fn raise_pair(a: &App) {
     }
     // 灵动岛是**另一个窗口**，它不在这一对里。TOPMOST 组内后设置者在上，
     // 不补这一步格言会把它压下去。规则：岛恒在格言之上（信息层 > 内容层）。
-    crate::island::raise(a);
+    crate::island::raise(a, topmost);
 }
 
-pub(crate) fn apply_topmost(a: &App) {
-    raise_pair(a);
+pub(crate) fn apply_topmost(a: &mut App) {
+    let topmost = desired_topmost(a);
+    a.topmost_active = topmost;
+    raise_pair(a, topmost);
+}
+
+/// 置顶保活间隔。`WS_EX_TOPMOST` 只保证窗口属于置顶带，
+/// 后设置的置顶窗口仍然可以压在它上面；因此需要低频重新提到带顶。
+const TOPMOST_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 低频把「总在最前」重新落到真实 z 序上。
+///
+/// 只在用户要求置顶且窗口可见时调用。`SetWindowPos` 不移动、不改尺寸、
+/// 不抢焦点，成本远低于一帧重绘。
+pub(crate) fn topmost_guard(a: &mut App, now: std::time::Instant) {
+    // 托盘菜单是另一个 TOPMOST 属主窗口；菜单开着时别把它压下去。
+    if !a.menu_host.is_null() && unsafe { IsWindowVisible(a.menu_host) } != 0 {
+        return;
+    }
+    let want = desired_topmost(a);
+    let changed = want != a.topmost_active;
+    // 降层只需要做一次；升层/保活才需要按 2 秒节拍反复校正。
+    // 每拍都 SetWindowPos 会在「仅桌面」且用户正在用别的窗口时白烧 CPU。
+    if !changed && (!want || now.duration_since(a.topmost_last) < TOPMOST_CHECK_EVERY) {
+        return;
+    }
+    a.topmost_last = now;
+    a.topmost_active = want;
+    raise_pair(a, want);
 }
 
 // ---------------------------------------------------------------- 毛玻璃
@@ -366,7 +449,7 @@ pub(crate) fn apply_mode(a: &mut App) {
     // 窗口尺寸可能变了，把时间日期块重新夹一次，别让它跑出可视区
     normalize_clock_offset(a);
     apply_glass(a);
-    raise_pair(a);
+    apply_topmost(a);
     render_and_present(a);
     a.cfg.save();
 }

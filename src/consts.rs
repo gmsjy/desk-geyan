@@ -51,6 +51,8 @@ pub const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 /// 每显示器 DPI 感知的窗口被拖到另一块（DPI 不同的）屏上时收到。
 /// wParam 低字 = X 轴 DPI，高字 = Y 轴 DPI。
 pub const WM_DPICHANGED: u32 = 0x02E0;
+/// DWM 合成状态变化（Aero 开关 / 主题切换 / DWM 重启）。
+pub const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_EXITSIZEMOVE: u32 = 0x0232;
 pub const WM_ENTERSIZEMOVE: u32 = 0x0231;

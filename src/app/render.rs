@@ -211,6 +211,10 @@ fn frame_mod(a: &App, ql: &QuoteLayout, cb: &ClockBox, qk: f32) -> FrameMod {
     }
 }
 
+/// ULW 失败后的退避间隔。失败通常是瞬态的（DWM 重启 / 显示模式切换），
+/// 但每拍重试会让 25Hz 定时器变成 25 次失败调用；2 秒足够快，也足够省。
+pub(crate) const PRESENT_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// 出一帧并上屏。**会清掉脏标记** —— 刚出的这一帧就是当前状态。
 ///
 /// 第一件事是夹时间日期块的偏移。缩放拖动刻意把这件事推到这里（见
@@ -224,10 +228,20 @@ pub(crate) fn render_and_present(a: &mut App) {
     build_frame(a, op);
     let (x, y) = (a.cfg.x, a.cfg.y);
     let hwnd = a.text;
-    a.frame.present(hwnd, x, y);
-    a.last_present = std::time::Instant::now();
-    a.renders = a.renders.wrapping_add(1);
-    a.dirty = false;
+    let ok = a.frame.present(hwnd, x, y);
+    let now = std::time::Instant::now();
+    a.last_attempt = now;
+    if ok {
+        a.last_present = now;
+        a.present_fails = 0;
+        a.renders = a.renders.wrapping_add(1);
+        a.dirty = false;
+    } else {
+        // 保留脏标记：内容还没真正上屏。`render_if_due` 会按
+        // `PRESENT_RETRY` 退避，看门狗也会在 2 秒后强制再试。
+        a.present_fails = a.present_fails.saturating_add(1);
+        a.dirty = true;
+    }
 }
 
 /// 标脏：内容变了，等下一次出帧。
@@ -250,7 +264,14 @@ pub(crate) fn render_if_due(a: &mut App, force: bool) {
         a.dirty = false;
         return;
     }
-    if !force && a.last_present.elapsed().as_millis() < DRAG_FRAME_MS {
+    // 失败退避：否则上一拍刚失败、这一拍又立刻重试。
+    if a.present_fails > 0
+        && a.last_attempt.elapsed() < PRESENT_RETRY
+        && !force
+    {
+        return;
+    }
+    if !force && a.last_attempt.elapsed().as_millis() < DRAG_FRAME_MS {
         return;
     }
     render_and_present(a);
