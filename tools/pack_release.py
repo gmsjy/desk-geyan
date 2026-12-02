@@ -134,7 +134,17 @@ def main() -> int:
             (["--selftest"], "全部通过", "selftest"),
             (["--quotes"], "格言库解析全部符合预期", "quotes"),
         ):
-            r = subprocess.run([str(exe2), *args], capture_output=True, text=True, env=env, timeout=300)
+            # 子进程输出是 UTF-8；中文 Windows 的默认 locale 是 GBK，
+            # 不显式指定就会 UnicodeDecodeError，把「自检通过」误判成失败。
+            r = subprocess.run(
+                [str(exe2), *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=300,
+            )
             out = (r.stdout or "") + (r.stderr or "")
             npass = out.count("[PASS]"); nfail = out.count("[FAIL]")
             good = (r.returncode == 0) and nfail == 0 and want in out
